@@ -83,6 +83,17 @@ function consolidationKey(sources: Source[]): string {
   return fingerprintId("cons", stableStringify(rows));
 }
 
+const SINGLE_KEY_PREFIX = "consolidate:concept:";
+
+// Older records of this store carry one `consolidationKey` instead of the map.
+function consolidatedConcepts(memory: Memory): string[] {
+  const single = (memory as Memory & { consolidationKey?: string }).consolidationKey;
+  return [
+    ...Object.keys(memory.consolidationKeys ?? {}),
+    ...(single?.startsWith(SINGLE_KEY_PREFIX) ? [single.slice(SINGLE_KEY_PREFIX.length)] : []),
+  ];
+}
+
 function sameIds(left: string[] | undefined, right: string[]): boolean {
   const ids = new Set(left);
   return ids.size === right.length && right.every((id) => ids.has(id));
@@ -149,17 +160,24 @@ export function registerConsolidateFunction(
         memory.agentId === undefined &&
         (!scopedProject || memory.project === scopedProject);
       const settled = new Set<string>();
-      for (const memory of await collectAll<Memory>(kv, KV.memories).catch(() => [])) {
-        if (!isCandidate(memory)) continue;
+      const live = (await collectAll<Memory>(kv, KV.memories).catch(() => [])).filter(isCandidate);
+      const liveIds = new Set(live.map((memory) => memory.id));
+      for (const memory of live) {
+        // A live parent means the publication was cut short; the next one repairs it.
+        if (memory.parentId && liveIds.has(memory.parentId)) continue;
         for (const [concept, key] of Object.entries(memory.consolidationKeys ?? {})) {
           settled.add(JSON.stringify([concept, key]));
         }
+        if (memory.consolidationKeys || !memory.sourceObservationIds?.length) continue;
+        const ids = [...new Set(memory.sourceObservationIds)].sort();
+        for (const concept of consolidatedConcepts(memory)) settled.add(JSON.stringify([concept, ids]));
       }
 
       for (const [concept, { top }] of sortedGroups) {
         if (llmCallCount >= MAX_LLM_CALLS) break;
         // Publishing would drop the answer, so the call goes to the next concept.
-        if (settled.has(JSON.stringify([concept, consolidationKey(top)]))) continue;
+        if (settled.has(JSON.stringify([concept, consolidationKey(top)])) ||
+            settled.has(JSON.stringify([concept, [...new Set(top.map((o) => o.id))].sort()]))) continue;
 
         const sessionIds = [...new Set(top.map((o) => o.sid))];
 
@@ -215,7 +233,10 @@ export function registerConsolidateFunction(
               const successors = children.get(parent.id);
               if (successors?.length !== 1) continue;
               const child = successors[0];
-              if (child.title.toLowerCase() !== parent.title.toLowerCase() ||
+              const inherited = consolidatedConcepts(child);
+              const sameSubject = child.title.toLowerCase() === parent.title.toLowerCase() ||
+                consolidatedConcepts(parent).some((name) => inherited.includes(name));
+              if (!sameSubject ||
                   child.version !== (parent.version || 1) + 1 ||
                   !child.supersedes?.includes(parent.id)) continue;
               const updatedAt = supersededAt(parent.updatedAt, new Date().toISOString());
@@ -231,6 +252,7 @@ export function registerConsolidateFunction(
             if (heads.some((memory) => memory.consolidationKeys?.[concept] === sourceKey)) return false;
             const legacy = heads.find((memory) =>
               !memory.consolidationKeys &&
+              consolidatedConcepts(memory).every((name) => name === concept) &&
               sameIds(memory.sourceObservationIds, obsIds) &&
               sameIds(memory.sessionIds, sessionIds),
             );
@@ -240,11 +262,24 @@ export function registerConsolidateFunction(
               return false;
             }
 
+            // Only memories saved through mem::remember carry an origin.
             const sameTitle = heads.filter((memory) =>
-              memory.title.toLowerCase() === parsed.title.toLowerCase(),
+              !memory.origin && memory.title.toLowerCase() === parsed.title.toLowerCase(),
             );
-            if (sameTitle.length > 1) return false;
-            const previous = sameTitle[0];
+            // New evidence often changes the title the model picks, not the subject.
+            const sameConcept = heads.find((memory) =>
+              memory.project === scopedProject && consolidatedConcepts(memory).includes(concept),
+            );
+            if (!sameConcept && sameTitle.length > 1) return false;
+            // Concepts that once got the same title share a memory. When one of them
+            // gets a title of its own, the shared text stays with the others.
+            const shared = sameConcept !== undefined && !sameTitle.includes(sameConcept) &&
+              consolidatedConcepts(sameConcept).some((name) => name !== concept);
+            if (shared) {
+              const { [concept]: _moved, ...consolidationKeys } = sameConcept.consolidationKeys ?? {};
+              await kv.set(KV.memories, sameConcept.id, { ...sameConcept, consolidationKeys });
+            }
+            const previous = shared ? undefined : sameConcept ?? sameTitle[0];
             const memory: Memory = {
               id: generateId("mem"),
               createdAt: now,

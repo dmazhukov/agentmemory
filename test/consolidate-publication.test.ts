@@ -3,6 +3,7 @@ import { registerConsolidateFunction } from "../src/functions/consolidate.js";
 import { KV } from "../src/state/schema.js";
 import { withKeyedLock } from "../src/state/keyed-mutex.js";
 import { safeAudit } from "../src/functions/audit.js";
+import { llmCallerDeadline } from "../src/providers/_fetch.js";
 import type { CompressedObservation, Memory, MemoryProvider, Session } from "../src/types.js";
 
 vi.mock("../src/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn() } }));
@@ -343,6 +344,142 @@ describe("consolidation publication", () => {
     expect(latest[0].version).toBe(2);
   });
 
+  it("keeps one live memory when new evidence makes the model reword the title", async () => {
+    const f = fixture();
+    await seed(f);
+    f.compress.mockResolvedValueOnce(xml("Auth uses rotating tokens")).mockResolvedValueOnce(xml("Rotating tokens back auth"));
+    await f.run();
+    const row = await f.kv.get<CompressedObservation>(KV.observations("session-a"), "session-a-auth-0");
+    await f.kv.set(KV.observations("session-a"), "session-a-auth-9", { ...row!, id: "session-a-auth-9", title: "auth 9", importance: 9 });
+    await f.run();
+    const live = (await f.memories()).filter((m) => m.isLatest !== false);
+    expect(live.map((m) => [m.title, m.version])).toEqual([["Rotating tokens back auth", 2]]);
+  });
+
+  it("evolves a memory that carries the older single consolidation key", async () => {
+    const f = fixture();
+    await seed(f);
+    const older = { ...memory("older", { title: "Old wording" }), consolidationKey: "consolidate:concept:auth" };
+    await f.kv.set(KV.memories, "older", older);
+    await f.kv.set(KV.memories, "other", { ...memory("other", { title: "Other" }), consolidationKey: "consolidate:concept:oauth" });
+    expect(await f.run()).toMatchObject({ consolidated: 1 });
+    const live = (await f.memories()).filter((m) => m.isLatest !== false);
+    expect(live.map((m) => m.title).sort()).toEqual(["Other", "Shared title"]);
+    expect(live.find((m) => m.title === "Shared title")).toMatchObject({ parentId: "older", version: 2 });
+  });
+
+  const shared = (id: string, concepts: string[]): CompressedObservation => ({
+    id, sessionId: "session-a", timestamp: "2026-01-01T00:00:00Z", type: "decision", title: id,
+    narrative: `Evidence ${id}`, facts: [], concepts, files: [], importance: 8,
+  });
+  const live = async (f: ReturnType<typeof fixture>) => (await f.memories()).filter((m) => m.isLatest !== false);
+
+  it.each(["the same title once", "an older memory with the same sources"])(
+    "keeps the text of both concepts after %s, when only one of them gets new evidence", async (start) => {
+      const f = fixture();
+      await seed(f, "session-a", "unrelated");
+      for (const id of ["s1", "s2", "s3"]) await f.kv.set(KV.observations("session-a"), id, shared(id, ["auth", "tokens"]));
+      const about = (prompt: string) => /Concept: "(.*?)"/.exec(prompt)![1];
+      if (start === "the same title once") {
+        await f.run();
+      } else {
+        await f.kv.set(KV.memories, "older", {
+          ...memory("older", { title: "On tokens", sourceObservationIds: ["s1", "s2", "s3"], sessionIds: ["session-a"] }),
+          consolidationKey: "consolidate:concept:tokens",
+        });
+      }
+      f.compress.mockImplementation(async (_system: string, prompt: string) => xml(`On ${about(prompt)}`));
+      for (const id of ["n1", "n2"]) {
+        await f.run();
+        await f.kv.set(KV.observations("session-a"), id, shared(id, ["auth"]));
+      }
+      await f.run();
+      expect((await live(f)).filter((m) => m.title === "On auth")).toHaveLength(1);
+      const tokens = (await live(f)).filter((m) => m.title !== "On auth" && m.title !== "On unrelated");
+      expect(tokens.length).toBeGreaterThan(0);
+      f.compress.mockClear();
+      await f.run();
+      expect(f.compress).not.toHaveBeenCalled();
+    },
+  );
+
+  it("asks about a concept whose sources match an older memory of another concept", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "older", {
+      ...memory("older", { title: "On tokens", sourceObservationIds: [0, 1, 2].map((i) => `session-a-auth-${i}`), sessionIds: ["session-a"] }),
+      consolidationKey: "consolidate:concept:tokens",
+    });
+    expect(await f.run()).toMatchObject({ consolidated: 1 });
+    expect((await live(f)).map((m) => m.title).sort()).toEqual(["On tokens", "Shared title"]);
+  });
+
+  it("evolves the memory of the concept, not another one that has the new title", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "own", memory("own", { title: "Old wording", consolidationKeys: { auth: "cons_old" } }));
+    await f.kv.set(KV.memories, "namesake", memory("namesake", { consolidationKeys: { tokens: "cons_tokens" } }));
+    await f.run();
+    const ids = (await live(f)).map((m) => m.id);
+    expect(ids).toContain("namesake");
+    expect(ids).not.toContain("own");
+  });
+
+  it("does not replace a saved memory that has the title the model picked", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "saved", memory("saved", { origin: { channel: "agent", capturedAt: "2026-01-01T00:00:00Z" } }));
+    expect(await f.run()).toMatchObject({ consolidated: 1 });
+    expect((await live(f)).map((m) => m.content).sort()).toEqual(["Independent content", "Previous content"]);
+  });
+
+  it("does not ask the model about unchanged sources of a memory with the older key", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "older", {
+      ...memory("older", { sourceObservationIds: ["session-a-auth-2", "session-a-auth-0", "session-a-auth-1"] }),
+      consolidationKey: "consolidate:concept:auth",
+    });
+    expect(await f.run()).toMatchObject({ consolidated: 0 });
+    expect(f.compress).not.toHaveBeenCalled();
+    await seed(f, "session-b");
+    expect(await f.run()).toMatchObject({ consolidated: 1 });
+  });
+
+  it("repairs a publication that was cut short although its sources did not change", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.run();
+    const [child] = await f.memories();
+    await f.kv.set(KV.memories, "parent", memory("parent"));
+    await f.kv.set(KV.memories, child.id, { ...child, version: 2, parentId: "parent", supersedes: ["parent"] });
+    await f.run();
+    expect((await f.memories()).filter((m) => m.isLatest !== false).map((m) => m.id)).toEqual([child.id]);
+  });
+
+  it("does not evolve a project's memory from a run over all projects", async () => {
+    const f = fixture();
+    await seed(f);
+    f.compress.mockResolvedValueOnce(xml("Project wording")).mockResolvedValueOnce(xml("Global wording"));
+    await f.run();
+    await seed(f, "session-b", "auth", "other");
+    await f.run("");
+    const live = (await f.memories()).filter((m) => m.isLatest !== false);
+    expect(live.map((m) => [m.title, m.project]).sort()).toEqual([["Global wording", undefined], ["Project wording", "app"]]);
+  });
+
+  it("finishes an interrupted publication whose title changed", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.kv.set(KV.memories, "parent", memory("parent", { title: "Old wording", consolidationKeys: { auth: "cons_old" } }));
+    await f.kv.set(KV.memories, "child", memory("child", {
+      title: "New wording", version: 2, parentId: "parent", supersedes: ["parent"], consolidationKeys: { auth: "cons_newer" },
+    }));
+    await f.run();
+    const live = (await f.memories()).filter((m) => m.isLatest !== false);
+    expect(live.map((m) => [m.parentId, m.version])).toEqual([["child", 3]]);
+  });
+
   it("skips a rerun when the concept and its source contents are unchanged", async () => {
     const f = fixture();
     await seed(f);
@@ -353,7 +490,15 @@ describe("consolidation publication", () => {
 
   it("spends its model calls on concepts that are not consolidated yet", async () => {
     const f = fixture();
-    for (let i = 0; i < 12; i++) await seed(f, "session-a", `concept-${i}`);
+    const session: Session = { id: "session-a", project: "app", cwd: "/synthetic", startedAt: "2026-01-01T00:00:00Z", status: "completed", observationCount: 3 };
+    await f.kv.set(KV.sessions, session.id, session);
+    const concepts = Array.from({ length: 12 }, (_, i) => `concept-${i}`);
+    for (let i = 0; i < 3; i++) {
+      await f.kv.set(KV.observations(session.id), `shared-${i}`, {
+        id: `shared-${i}`, sessionId: session.id, timestamp: session.startedAt, type: "decision", title: `shared ${i}`,
+        narrative: `Evidence ${i}`, facts: [], concepts, files: [], importance: 8,
+      } satisfies CompressedObservation);
+    }
     f.compress.mockImplementation(async (_system: string, prompt: string) => xml(prompt.split("\n")[0]));
     expect(await f.run()).toMatchObject({ consolidated: 10 });
     expect(await f.run()).toMatchObject({ consolidated: 2 });
@@ -375,14 +520,31 @@ describe("consolidation publication", () => {
     expect(f.compress).toHaveBeenCalledTimes(2);
   });
 
+  it("still consolidates when the read that finds settled concepts fails", async () => {
+    const f = fixture();
+    await seed(f);
+    const list = f.kv.list;
+    let failed = false;
+    f.kv.list = async <T>(scope: string): Promise<T[]> => {
+      if (scope === KV.memories && !failed) { failed = true; throw new Error("storage unavailable"); }
+      return list<T>(scope);
+    };
+    expect(await f.run()).toMatchObject({ consolidated: 1 });
+  });
+
   it("waits up to two minutes for a slow model", async () => {
     vi.useFakeTimers();
     const f = fixture();
     await seed(f);
-    f.compress.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(xml("Slow")), 90_000)));
+    let providerDeadline = 0;
+    f.compress.mockImplementation(() => {
+      providerDeadline = llmCallerDeadline()! - Date.now();
+      return new Promise((resolve) => setTimeout(() => resolve(xml("Slow")), 119_999));
+    });
     const slow = f.run();
-    await vi.advanceTimersByTimeAsync(90_000);
+    await vi.advanceTimersByTimeAsync(119_999);
     expect(await slow).toMatchObject({ consolidated: 1 });
+    expect(providerDeadline).toBe(120_000);
 
     const g = fixture();
     await seed(g);
