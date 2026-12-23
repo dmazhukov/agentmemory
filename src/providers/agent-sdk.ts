@@ -65,7 +65,9 @@ export class AgentSDKProvider implements MemoryProvider {
           prompt: userPrompt,
           options: {
             systemPrompt,
-            maxTurns: 1,
+            // The model may spend a turn on a tool call that allowedTools
+            // refuses; with one turn the SDK then ends without an answer.
+            maxTurns: 6,
             allowedTools: [],
           },
         })
