@@ -4,7 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 // closure can't safely reference non-hoisted bindings. Use vi.hoisted to
 // declare the mock's mutable state alongside the mock itself.
 const state = vi.hoisted(() => ({
-  queryCalls: [] as Array<{ systemPrompt: string; userPrompt: string; maxTurns?: number }>,
+  queryCalls: [] as Array<{ systemPrompt: string; userPrompt: string; maxTurns?: number; tools?: unknown; settingSources?: unknown }>,
   mockResult: "<result>ok</result>" as
     | string
     | ((systemPrompt: string, userPrompt: string) => string),
@@ -16,9 +16,9 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
     options,
   }: {
     prompt: string;
-    options: { systemPrompt: string; maxTurns?: number };
+    options: { systemPrompt: string; maxTurns?: number; tools?: unknown; settingSources?: unknown };
   }) => {
-    state.queryCalls.push({ systemPrompt: options.systemPrompt, userPrompt: prompt, maxTurns: options.maxTurns });
+    state.queryCalls.push({ ...options, userPrompt: prompt });
     async function* gen() {
       const value =
         typeof state.mockResult === "function"
@@ -43,9 +43,10 @@ describe("AgentSDKProvider recursion guard", () => {
     delete process.env.AGENTMEMORY_SDK_CHILD;
   });
 
-  it("leaves the model turns to answer after a refused tool call", async () => {
+  it("gives captured text no tools or local settings, and more than one turn to answer", async () => {
     await new AgentSDKProvider().summarize("sys", "chunk");
-    expect(state.queryCalls[0].maxTurns).toBe(6);
+    expect(state.queryCalls[0]).toMatchObject({ tools: [], settingSources: [] });
+    expect(state.queryCalls[0].maxTurns).toBeGreaterThan(1);
   });
 
   it("concurrent summarize calls each return the SDK result (no empty siblings)", async () => {
