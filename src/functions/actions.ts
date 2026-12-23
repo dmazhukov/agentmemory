@@ -113,7 +113,7 @@ export function registerActionsFunction(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: "actionId is required" };
       }
 
-      return withKeyedLock(`mem:action:${data.actionId}`, async () => {
+      const result = await withKeyedLock(`mem:action:${data.actionId}`, async () => {
         const action = await kv.get<Action>(KV.actions, data.actionId);
         if (!action) {
           return { success: false, error: "action not found" };
@@ -138,12 +138,11 @@ export function registerActionsFunction(sdk: IIIClient, kv: StateKV): void {
           after: action,
         });
 
-        if (data.status === "done") {
-          await propagateCompletion(kv, action.id);
-        }
-
         return { success: true, action };
       });
+      // This locks the dependent actions, so it must not hold the lock above.
+      if (result.success && data.status === "done") await propagateCompletion(kv, data.actionId);
+      return result;
     },
   );
 

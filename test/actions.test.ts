@@ -227,6 +227,18 @@ describe("Actions Functions", () => {
     });
   });
 
+  it("finishes when two actions that require each other are completed together", async () => {
+    const create = async (title: string) =>
+      ((await sdk.trigger("mem::action-create", { title })) as { action: Action }).action.id;
+    const [a, b] = [await create("a"), await create("b")];
+    for (const [sourceActionId, targetActionId] of [[a, b], [b, a], [a, a]]) {
+      await sdk.trigger("mem::action-edge-create", { sourceActionId, targetActionId, type: "requires" });
+    }
+    const done = Promise.all([a, b].map((actionId) => sdk.trigger("mem::action-update", { actionId, status: "done" })));
+    const stuck = new Promise((resolve) => setTimeout(() => resolve("stuck"), 1_000));
+    expect(await Promise.race([done, stuck])).toMatchObject([{ success: true }, { success: true }]);
+  });
+
   describe("mem::action-edge-create", () => {
     it("creates an edge between two actions", async () => {
       const source = (await sdk.trigger("mem::action-create", {
