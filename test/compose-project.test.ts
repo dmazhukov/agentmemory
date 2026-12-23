@@ -62,6 +62,43 @@ describe("Worker Compose project", () => {
     ]);
   });
 
+  it("binds REST to AGENTMEMORY_REST_HOST and keeps the engine on loopback", () => {
+    const compose = parse(renderWorkerCompose(options({
+      workerEnvironment: { AGENTMEMORY_REST_HOST: " 0.0.0.0 ", AGENTMEMORY_SECRET: "test-secret" },
+    })));
+    expect(compose.containers.http.config_override.host).toBe("0.0.0.0");
+    expect(compose.engine.workers["iii-worker-manager"].host).toBe("127.0.0.1");
+    expect(parse(renderWorkerCompose(options())).containers.http.config_override.host).toBe("127.0.0.1");
+  });
+
+  it.each([undefined, "", "  "])("refuses a network REST bind when AGENTMEMORY_SECRET is %j", (secret) => {
+    expect(() => renderWorkerCompose(options({
+      workerEnvironment: { AGENTMEMORY_REST_HOST: "0.0.0.0", AGENTMEMORY_SECRET: secret },
+    }))).toThrow("AGENTMEMORY_REST_HOST=0.0.0.0 requires AGENTMEMORY_SECRET");
+  });
+
+  it.each(["127.0.0.1", "::1"])("allows a loopback REST bind to %s without a secret", (host) => {
+    const text = renderWorkerCompose(options({ workerEnvironment: { AGENTMEMORY_REST_HOST: host } }));
+    expect(parse(text).containers.http.config_override.host).toBe(host);
+  });
+
+  it.each(["example.com", "0.0.0.0:3111", "0.0.0.0\n      port: 1"])("rejects %j as a REST host", (host) => {
+    expect(() => renderWorkerCompose(options({
+      workerEnvironment: { AGENTMEMORY_REST_HOST: host, AGENTMEMORY_SECRET: "test-secret" },
+    }))).toThrow("AGENTMEMORY_REST_HOST must be an IP address");
+  });
+
+  it("takes the REST call timeout from AGENTMEMORY_REST_TIMEOUT_MS", () => {
+    const timeout = (value?: string) => parse(renderWorkerCompose(options({
+      workerEnvironment: { AGENTMEMORY_REST_TIMEOUT_MS: value },
+    }))).containers.http.config_override.default_timeout;
+    expect(timeout()).toBe(180000);
+    expect(timeout("300000")).toBe(300000);
+    for (const bad of ["0", "-1", "5m", "1.5"]) {
+      expect(() => timeout(bad)).toThrow("AGENTMEMORY_REST_TIMEOUT_MS must be a positive integer.");
+    }
+  });
+
   it("pins registry workers and configures the isolated engine, state and HTTP", () => {
     const text = renderWorkerCompose(options());
     expect(text).toContain("namespace: agentmemory-3511");

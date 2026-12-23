@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { parse, stringify } from "yaml";
 import { MAX_STARTUP_TIMEOUT_MS } from "./readiness.js";
@@ -295,6 +296,26 @@ export interface ComposeProjectOptions {
   legacySpoolDir?: string;
 }
 
+function restHost(env: NodeJS.ProcessEnv): string {
+  const host = env["AGENTMEMORY_REST_HOST"]?.trim() || "127.0.0.1";
+  if (!isIP(host)) {
+    throw new Error(`AGENTMEMORY_REST_HOST must be an IP address; got ${JSON.stringify(host)}.`);
+  }
+  if (!host.startsWith("127.") && host !== "::1" && !env["AGENTMEMORY_SECRET"]?.trim()) {
+    throw new Error(`AGENTMEMORY_REST_HOST=${host} requires AGENTMEMORY_SECRET, because the REST API accepts every request without one.`);
+  }
+  return host;
+}
+
+function restTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const value = env["AGENTMEMORY_REST_TIMEOUT_MS"]?.trim();
+  if (!value) return 180_000;
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new Error("AGENTMEMORY_REST_TIMEOUT_MS must be a positive integer.");
+  }
+  return Number(value);
+}
+
 function corsAllowedOrigins(restPort: number, viewerPort: number, env: NodeJS.ProcessEnv): string[] {
   return [...new Set([
     `http://localhost:${restPort}`,
@@ -394,9 +415,9 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     ...restartPolicyLines("    ", restartEnabled),
     ...(workerBinDir ? [`    scripts:`, `      run: ${yamlString(windows ? windowsWorkerScript(httpScript) : shellCommand(httpScript, []))}`] : []),
     "    config_override:",
-    "      host: 127.0.0.1",
+    `      host: ${yamlString(restHost(options.workerEnvironment ?? process.env))}`,
     `      port: ${restPort}`,
-    "      default_timeout: 180000",
+    `      default_timeout: ${restTimeoutMs(options.workerEnvironment ?? process.env)}`,
     "      cors:",
     "        allowed_origins:",
     ...corsAllowedOrigins(restPort, viewerPort, options.workerEnvironment ?? process.env)
