@@ -58,6 +58,18 @@ export function lessonLockKey(id: string): string {
   return `mem:lesson:${id}`;
 }
 
+// Removes the record itself, where mem::lesson-delete only marks it deleted.
+export function purgeLesson(kv: StateKV, id: string): Promise<boolean> {
+  return withKeyedLock(lessonLockKey(id), async () => {
+    if (!(await kv.get<Lesson>(KV.lessons, id))) return false;
+    await kv.delete(KV.lessons, id);
+    lessonRecords.delete(id);
+    if (lessonIndex) lessonIndex.remove(id);
+    noteLessonMutation();
+    return true;
+  });
+}
+
 // Replay and direct saves keep distinct ID prefixes. Lock both generations so
 // deletion or reinforcement cannot race a lookup of an existing content-only ID.
 export function withProjectLesson<T>(
