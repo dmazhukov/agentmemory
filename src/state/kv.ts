@@ -117,6 +117,10 @@ export function orderLikeInsertion<T>(values: T[]): T[] {
 
 export async function collectAll<T = unknown>(kv: StateKV, scope: string): Promise<T[]> {
   if (typeof kv.iterate !== 'function') return kv.list<T>(scope)
+  // One request per key costs seconds on a store of 80k records, so keys are
+  // walked only when one request fails, as it does over the message size limit.
+  const whole = await kv.list<T>(scope).catch(() => null)
+  if (whole) return whole.filter((value) => value != null)
   const out: T[] = []
   for await (const page of kv.iterate<T>(scope)) out.push(...page)
   if (kv.backend === 'redis') return orderLikeInsertion(out)

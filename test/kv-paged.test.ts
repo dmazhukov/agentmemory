@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { StateKV } from "../src/state/kv.js";
+import { StateKV, collectAll } from "../src/state/kv.js";
 import { KV } from "../src/state/schema.js";
 import { pinGraphState } from "../src/state/graph-generation.js";
 import { encodeCursor } from "../src/state/list-query.js";
@@ -153,6 +153,34 @@ describe("StateKV paged reads", () => {
   });
 });
 
+describe("collectAll", () => {
+  const rows = Object.fromEntries([...Array(300)].map((_, i) => [`k${i}`, { id: `k${i}` }]));
+
+  it("reads a scope that fits in one message with one request and drops empty rows", async () => {
+    const store = new Map();
+    seed(store, KV.insights, { ...rows, empty: null });
+    const sdk = fakeSdk(store);
+    expect(await collectAll(new StateKV(sdk as never), KV.insights)).toEqual(Object.values(rows));
+    expect(sdk.calls.map((c) => c.function_id)).toEqual(["state::list"]);
+  });
+
+  it("walks the keys when the single request fails, and reports a store that does not answer", async () => {
+    const store = new Map();
+    seed(store, KV.insights, rows);
+    const failing = (...functions: string[]) => {
+      const sdk = fakeSdk(store);
+      const raw = sdk.trigger;
+      sdk.trigger = async (req: Call) => {
+        if (functions.includes(req.function_id)) throw new Error(`${req.function_id} refused`);
+        return raw(req);
+      };
+      return new StateKV(sdk as never);
+    };
+    expect(await collectAll(failing("state::list"), KV.insights)).toEqual(Object.values(rows));
+    await expect(collectAll(failing("state::list", "state::list_keys"), KV.insights)).rejects.toThrow("state::list_keys refused");
+  });
+});
+
 describe("collectAll redis ordering", () => {
   it("orders the whole result like list() even across page boundaries", async () => {
     const store = new Map();
@@ -164,7 +192,7 @@ describe("collectAll redis ordering", () => {
     seed(store, KV.insights, entries);
     const kv = new StateKV(fakeSdk(store) as never, { backend: "redis" });
     const listed = await kv.list<{ id: string }>(KV.insights);
-    const { collectAll } = await import("../src/state/kv.js");
+    kv.list = async () => { throw new Error("payload_too_large"); };
     const collected = await collectAll<{ id: string }>(kv, KV.insights);
     expect(collected.map((r) => r.id)).toEqual(listed.map((r) => r.id));
   });
