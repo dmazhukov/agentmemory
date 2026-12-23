@@ -77,15 +77,15 @@ describe("Worker Compose project", () => {
     }))).toThrow("AGENTMEMORY_REST_HOST=0.0.0.0 requires AGENTMEMORY_SECRET");
   });
 
-  it.each(["127.0.0.1", "::1"])("allows a loopback REST bind to %s without a secret", (host) => {
-    const text = renderWorkerCompose(options({ workerEnvironment: { AGENTMEMORY_REST_HOST: host } }));
-    expect(parse(text).containers.http.config_override.host).toBe(host);
+  it("keeps the default bind when AGENTMEMORY_REST_HOST is empty", () => {
+    const text = renderWorkerCompose(options({ workerEnvironment: { AGENTMEMORY_REST_HOST: "" } }));
+    expect(parse(text).containers.http.config_override.host).toBe("127.0.0.1");
   });
 
-  it.each(["example.com", "0.0.0.0:3111", "0.0.0.0\n      port: 1"])("rejects %j as a REST host", (host) => {
+  it.each(["::", "::1", "172.17.0.1", "example.com", "0.0.0.0:3111", "0.0.0.0\n      port: 1"])("rejects %j as a REST host", (host) => {
     expect(() => renderWorkerCompose(options({
       workerEnvironment: { AGENTMEMORY_REST_HOST: host, AGENTMEMORY_SECRET: "test-secret" },
-    }))).toThrow("AGENTMEMORY_REST_HOST must be an IP address");
+    }))).toThrow("AGENTMEMORY_REST_HOST must be 127.0.0.1 or 0.0.0.0");
   });
 
   it("takes the REST call timeout from AGENTMEMORY_REST_TIMEOUT_MS", () => {

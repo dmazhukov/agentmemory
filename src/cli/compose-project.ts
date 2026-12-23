@@ -1,5 +1,4 @@
 import { chmodSync, existsSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { isIP } from "node:net";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { parse, stringify } from "yaml";
 import { MAX_STARTUP_TIMEOUT_MS } from "./readiness.js";
@@ -299,11 +298,12 @@ export interface ComposeProjectOptions {
 
 function restHost(env: NodeJS.ProcessEnv): string {
   const host = env["AGENTMEMORY_REST_HOST"]?.trim() || "127.0.0.1";
-  if (!isIP(host)) {
-    throw new Error(`AGENTMEMORY_REST_HOST must be an IP address; got ${JSON.stringify(host)}.`);
+  // The CLI checks readiness on 127.0.0.1, so any other single address would never pass it.
+  if (host !== "127.0.0.1" && host !== "0.0.0.0") {
+    throw new Error(`AGENTMEMORY_REST_HOST must be 127.0.0.1 or 0.0.0.0; got ${JSON.stringify(host)}.`);
   }
-  if (!host.startsWith("127.") && host !== "::1" && !env["AGENTMEMORY_SECRET"]?.trim()) {
-    throw new Error(`AGENTMEMORY_REST_HOST=${host} requires AGENTMEMORY_SECRET, because the REST API accepts every request without one.`);
+  if (host === "0.0.0.0" && !env["AGENTMEMORY_SECRET"]?.trim()) {
+    throw new Error("AGENTMEMORY_REST_HOST=0.0.0.0 requires AGENTMEMORY_SECRET in the environment.");
   }
   return host;
 }
