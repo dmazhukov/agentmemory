@@ -2,6 +2,7 @@ import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
 import { KV, generateId } from "../state/schema.js";
 import type { Action, ActionEdge, Crystal, MemoryProvider } from "../types.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import { scrubRecord } from "./privacy.js";
 
 interface CrystalDigest {
@@ -91,9 +92,11 @@ export function registerCrystallizeFunction(
           ),
         );
 
-        for (const action of actions) {
-          const updated = { ...action, crystallizedInto: crystal.id };
-          await kv.set(KV.actions, action.id, updated);
+        for (const { id } of actions) {
+          await withKeyedLock(`mem:action:${id}`, async () => {
+            const current = await kv.get<Action>(KV.actions, id);
+            if (current) await kv.set(KV.actions, id, { ...current, crystallizedInto: crystal.id });
+          });
         }
 
         return { success: true, crystal };

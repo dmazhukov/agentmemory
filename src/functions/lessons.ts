@@ -58,15 +58,20 @@ export function lessonLockKey(id: string): string {
   return `mem:lesson:${id}`;
 }
 
-// Removes the record itself, where mem::lesson-delete only marks it deleted.
-export function purgeLesson(kv: StateKV, id: string): Promise<boolean> {
+// The record stays, marked deleted, so that saving the same source again does
+// not bring the lesson back.
+export function markLessonDeleted(kv: StateKV, id: string): Promise<Lesson | null> {
   return withKeyedLock(lessonLockKey(id), async () => {
-    if (!(await kv.get<Lesson>(KV.lessons, id))) return false;
-    await kv.delete(KV.lessons, id);
-    lessonRecords.delete(id);
-    if (lessonIndex) lessonIndex.remove(id);
+    const current = await kv.get<Lesson>(KV.lessons, id);
+    if (!current || current.deleted) return null;
+    current.deleted = true;
+    current.updatedAt = new Date().toISOString();
+    await kv.set(KV.lessons, current.id, current);
+    lessonRecords.delete(current.id);
+    if (lessonIndex) lessonIndex.remove(current.id);
     noteLessonMutation();
-    return true;
+    await deleteFacetsForTargets(kv, [current.id]);
+    return current;
   });
 }
 
@@ -393,18 +398,7 @@ export function registerLessonsFunctions(sdk: IIIClient, kv: StateKV): void {
         return { success: false, error: "lessonId is required" };
       }
 
-      const lesson = await withKeyedLock(lessonLockKey(data.lessonId), async () => {
-        const current = await kv.get<Lesson>(KV.lessons, data.lessonId);
-        if (!current || current.deleted) return null;
-        current.deleted = true;
-        current.updatedAt = new Date().toISOString();
-        await kv.set(KV.lessons, current.id, current);
-        lessonRecords.delete(current.id);
-        if (lessonIndex) lessonIndex.remove(current.id);
-        noteLessonMutation();
-        await deleteFacetsForTargets(kv, [current.id]);
-        return current;
-      });
+      const lesson = await markLessonDeleted(kv, data.lessonId);
       if (!lesson) {
         return { success: false, error: "lesson not found" };
       }

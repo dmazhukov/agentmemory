@@ -64,19 +64,21 @@ export function registerCheckpointsFunction(sdk: IIIClient, kv: StateKV): void {
           };
           await kv.set(KV.actionEdges, edge.id, edge);
 
-          const action = await kv.get<Action>(KV.actions, actionId);
-          if (action && action.status === "pending") {
-            const previousStatus = action.status;
-            action.status = "blocked";
-            action.updatedAt = now.toISOString();
-            await kv.set(KV.actions, action.id, action);
-            await recordAudit(kv, "action_update", "mem::checkpoint-create", [action.id], {
-              action: "status-change",
-              previousStatus,
-              newStatus: action.status,
-              checkpointId: checkpoint.id,
-            });
-          }
+          await withKeyedLock(`mem:action:${actionId}`, async () => {
+            const action = await kv.get<Action>(KV.actions, actionId);
+            if (action && action.status === "pending") {
+              const previousStatus = action.status;
+              action.status = "blocked";
+              action.updatedAt = now.toISOString();
+              await kv.set(KV.actions, action.id, action);
+              await recordAudit(kv, "action_update", "mem::checkpoint-create", [action.id], {
+                action: "status-change",
+                previousStatus,
+                newStatus: action.status,
+                checkpointId: checkpoint.id,
+              });
+            }
+          });
         }
       }
 

@@ -7,7 +7,7 @@ import { deleteMemoryUnderLock } from "../state/memory-utils.js";
 import { recordAudit, safeAudit, queryAudit } from "./audit.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
-import { purgeLesson } from "./lessons.js";
+import { markLessonDeleted } from "./lessons.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getSearchIndex, vectorIndexRemove, flushIndexSave } from "./search.js";
 import { logger } from "../logger.js";
@@ -20,11 +20,13 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-// Prefix, collection and the lock its writers hold.
+// Prefix, collection and lock key. The key has to match the one the writers of
+// that collection take, or a deleted record comes back with their next write.
 const PREFIXED_SCOPES: ReadonlyArray<readonly [string, string, string]> = [
   ["ins_", KV.insights, "insight:"],
   ["act_", KV.actions, "mem:action:"],
   ["crys_", KV.crystals, "mem:crystal:"],
+  ["crystal_", KV.crystals, "mem:crystal:"],
   ["ckpt_", KV.checkpoints, "mem:checkpoint:"],
 ];
 
@@ -32,7 +34,7 @@ async function deletePrefixedRecord(
   kv: StateKV,
   id: string,
 ): Promise<"deleted" | "missing"> {
-  if (id.startsWith("lsn_")) return (await purgeLesson(kv, id)) ? "deleted" : "missing";
+  if (id.startsWith("lsn_") || id.startsWith("lesson_")) return (await markLessonDeleted(kv, id)) ? "deleted" : "missing";
   const match = PREFIXED_SCOPES.find(([prefix]) => id.startsWith(prefix));
   if (!match) return "missing";
   const [, scope, lock] = match;

@@ -146,8 +146,9 @@ export function registerSketchesFunction(sdk: IIIClient, kv: StateKV): void {
 
         const promotedIds: string[] = [];
         for (const actionId of sketch.actionIds) {
-          const action = await kv.get<Action>(KV.actions, actionId);
-          if (action) {
+          await withKeyedLock(`mem:action:${actionId}`, async () => {
+            const action = await kv.get<Action>(KV.actions, actionId);
+            if (!action) return;
             delete action.sketchId;
             if (data.project) {
               action.project = data.project;
@@ -159,7 +160,7 @@ export function registerSketchesFunction(sdk: IIIClient, kv: StateKV): void {
               sketchId: sketch.id,
             });
             promotedIds.push(action.id);
-          }
+          });
         }
 
         sketch.status = "promoted";
