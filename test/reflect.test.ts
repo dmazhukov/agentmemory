@@ -794,12 +794,46 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 3, clustersUnchanged: 0 });
   });
 
+  const insight = (n: number, extra: Partial<Insight> = {}) => ({
+    id: `ins_${n}`, title: `Insight ${n}`, content: `Content ${n}`, confidence: 0.8, reinforcements: 0,
+    sourceConceptCluster: ["Beta", "alpha"], sourceMemoryIds: [], sourceLessonIds: [], sourceCrystalIds: [],
+    tags: [], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", decayRate: 0.05, ...extra,
+  });
+
+  it.each([["alpha", "beta"], ["gamma", "delta"], ["omega", "sigma"]])(
+    "a scheduled run passes over the full cluster %s, %s in any word order and goes on to the others", async (...cluster) => {
+      for (let n = 1; n <= 8; n++) {
+        await kv.set(KV.insights, `ins_${n}`, insight(n, { sourceConceptCluster: n % 2 ? cluster : [...cluster].reverse() }));
+      }
+      expect(await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true }))
+        .toMatchObject({ clustersProcessed: 2, clustersSkipped: 1 });
+    },
+  );
+
+  it("caps a cluster with more concepts than an insight stores", async () => {
+    const big = { sdk: mockSdk(), kv: mockKV() };
+    registerReflectFunctions(big.sdk as never, big.kv as never, provider as never);
+    const words = Array.from({ length: 40 }, (_, i) => `term${String(i).padStart(2, "0")}`).join(" ");
+    for (let n = 1; n <= 3; n++) await big.kv.set(KV.semantic, `sem_${n}`, makeSemantic(words, `sem_${n}`));
+    let n = 0;
+    provider.summarize.mockImplementation(async () => `<insights>${[1, 2, 3, 4].map(() =>
+      `<insight confidence="0.8" title="T" sources="F1 F2 F3">Insight number ${++n} about these terms.</insight>`).join("")}</insights>`);
+    await big.sdk.trigger("mem::reflect", {});
+    await big.sdk.trigger("mem::reflect", {});
+    expect(await big.kv.list(KV.insights)).toHaveLength(8);
+    expect(await big.sdk.trigger("mem::reflect", {})).toMatchObject({ clustersProcessed: 0, clustersSkipped: 1 });
+  });
+
+  it("reflects when the read that counts insights fails", async () => {
+    const list = kv.list;
+    kv.list = async <T>(scope: string): Promise<T[]> => {
+      if (scope === KV.insights) throw new Error("storage unavailable");
+      return list<T>(scope);
+    };
+    expect(await sdk.trigger("mem::reflect", {})).toMatchObject({ clustersProcessed: 3 });
+  });
+
   it("stops asking about a cluster that already holds eight insights", async () => {
-    const insight = (n: number, extra: Partial<Insight> = {}) => ({
-      id: `ins_${n}`, title: `Insight ${n}`, content: `Content ${n}`, confidence: 0.8, reinforcements: 0,
-      sourceConceptCluster: ["Beta", "alpha"], sourceMemoryIds: [], sourceLessonIds: [], sourceCrystalIds: [],
-      tags: [], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", decayRate: 0.05, ...extra,
-    });
     for (let n = 1; n <= 7; n++) await kv.set(KV.insights, `ins_${n}`, insight(n));
     await kv.set(KV.insights, "ins_8", insight(8, { deleted: true }));
     await kv.set(KV.insights, "ins_9", insight(9, { project: "other" }));
