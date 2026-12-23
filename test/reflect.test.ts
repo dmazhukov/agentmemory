@@ -794,6 +794,23 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 3, clustersUnchanged: 0 });
   });
 
+  it("stops asking about a cluster that already holds eight insights", async () => {
+    const insight = (n: number, extra: Partial<Insight> = {}) => ({
+      id: `ins_${n}`, title: `Insight ${n}`, content: `Content ${n}`, confidence: 0.8, reinforcements: 0,
+      sourceConceptCluster: ["Beta", "alpha"], sourceMemoryIds: [], sourceLessonIds: [], sourceCrystalIds: [],
+      tags: [], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", decayRate: 0.05, ...extra,
+    });
+    for (let n = 1; n <= 7; n++) await kv.set(KV.insights, `ins_${n}`, insight(n));
+    await kv.set(KV.insights, "ins_8", insight(8, { deleted: true }));
+    await kv.set(KV.insights, "ins_9", insight(9, { project: "other" }));
+    expect(await sdk.trigger("mem::reflect", {})).toMatchObject({ clustersProcessed: 3, clustersSkipped: 0 });
+
+    await kv.set(KV.insights, "ins_8", insight(8));
+    expect(await sdk.trigger("mem::reflect", {})).toMatchObject({ clustersProcessed: 2, clustersSkipped: 1 });
+    const asked = provider.summarize.mock.calls.slice(3).map(([, prompt]) => String(prompt));
+    expect(asked.some((prompt) => prompt.includes("alpha"))).toBe(false);
+  });
+
   it("tries a cluster whose call failed again on the next run", async () => {
     provider.summarize.mockRejectedValueOnce(new Error("429 Too Many Requests"));
     expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ success: false, failedClusters: 1, clustersProcessed: 3 });

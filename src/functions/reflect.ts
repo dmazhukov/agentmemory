@@ -25,6 +25,9 @@ import { checkPayloadFrameSize, payloadByteLength } from "../state/frame-guard.j
 
 export const INSIGHT_MAX_RESULTS = 500;
 export const INSIGHT_MAX_SOURCES = 20;
+// New evidence makes a cluster eligible again, and the model words the same
+// conclusion differently each time, so a busy cluster would grow without end.
+export const INSIGHT_MAX_PER_CLUSTER = 8;
 export const REFLECT_MAX_RECORD_BYTES = 4 * 1024;
 export const REFLECT_MAX_TYPE_BYTES = 16 * 1024;
 export const REFLECT_MAX_CONCEPTS = 32;
@@ -72,6 +75,20 @@ function selectEvidence<T extends { id: string }>(items: T[], record: (item: T) 
     bytes += size;
   }
   return selected;
+}
+
+function clusterSignature(concepts: string[]): string {
+  return JSON.stringify(concepts.map((c) => String(c).toLowerCase()).sort());
+}
+
+async function insightsPerCluster(kv: StateKV, project: string | undefined): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  for (const insight of await collectAll<Insight>(kv, KV.insights)) {
+    if (insight.deleted || (insight.project || null) !== (project || null)) continue;
+    const signature = clusterSignature(insight.sourceConceptCluster ?? []);
+    counts.set(signature, (counts.get(signature) ?? 0) + 1);
+  }
+  return counts;
 }
 
 interface ConceptCluster {
@@ -598,6 +615,7 @@ export function registerReflectFunctions(
       let rejectedInsights = 0;
       let failedClusters = 0;
       const acceptedIds = new Set<string>();
+      const existingInsights = await insightsPerCluster(kv, data?.project).catch(() => new Map<string, number>());
 
       for (const [index, candidates] of conceptClusters.entries()) {
         if (totalInsights >= maxTotal) break;
@@ -608,6 +626,11 @@ export function registerReflectFunctions(
         const conceptNames = [...new Set(candidates)]
           .filter((name) => payloadByteLength(name) <= REFLECT_MAX_CONCEPT_BYTES)
           .slice(0, REFLECT_MAX_CONCEPTS);
+
+        if ((existingInsights.get(clusterSignature(conceptNames)) ?? 0) >= INSIGHT_MAX_PER_CLUSTER) {
+          clustersSkipped++;
+          continue;
+        }
 
         const conceptSet = new Set(conceptNames.map((c) => c.toLowerCase()));
 
