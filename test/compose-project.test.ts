@@ -99,6 +99,11 @@ describe("Worker Compose project", () => {
     }
   });
 
+  it("hands the Claude subscription token to the worker", () => {
+    const text = renderWorkerCompose(options({ workerEnvironment: { CLAUDE_CODE_OAUTH_TOKEN: "synthetic-token" } }));
+    expect(parse(text).containers.agentmemory.environment.CLAUDE_CODE_OAUTH_TOKEN).toBe("synthetic-token");
+  });
+
   it("pins registry workers and configures the isolated engine, state and HTTP", () => {
     const text = renderWorkerCompose(options());
     expect(text).toContain("namespace: agentmemory-3511");
