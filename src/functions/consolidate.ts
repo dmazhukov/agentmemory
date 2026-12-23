@@ -74,6 +74,7 @@ function evidence(o: CompressedObservation) {
 
 type Source = ReturnType<typeof evidence> & { sid: string };
 const MAX_SOURCES_PER_CONCEPT = 8;
+const COMPRESS_TIMEOUT_MS = 120_000;
 
 function consolidationKey(sources: Source[]): string {
   const rows = sources
@@ -139,8 +140,26 @@ export function registerConsolidateFunction(
         .filter(([, g]) => g.count >= 3)
         .sort((a, b) => b[1].count - a[1].count);
 
+      const scopedProject =
+        typeof data.project === "string" && data.project.trim().length > 0
+          ? data.project.trim()
+          : undefined;
+      const isCandidate = (memory: Memory) =>
+        memory.isLatest !== false &&
+        memory.agentId === undefined &&
+        (!scopedProject || memory.project === scopedProject);
+      const settled = new Set<string>();
+      for (const memory of await collectAll<Memory>(kv, KV.memories).catch(() => [])) {
+        if (!isCandidate(memory)) continue;
+        for (const [concept, key] of Object.entries(memory.consolidationKeys ?? {})) {
+          settled.add(JSON.stringify([concept, key]));
+        }
+      }
+
       for (const [concept, { top }] of sortedGroups) {
         if (llmCallCount >= MAX_LLM_CALLS) break;
+        // Publishing would drop the answer, so the call goes to the next concept.
+        if (settled.has(JSON.stringify([concept, consolidationKey(top)]))) continue;
 
         const sessionIds = [...new Set(top.map((o) => o.sid))];
 
@@ -155,12 +174,12 @@ export function registerConsolidateFunction(
         try {
           llmCallCount++;
           const response = await Promise.race([
-            withLlmDeadline(Date.now() + 30_000, () => provider.compress(
+            withLlmDeadline(Date.now() + COMPRESS_TIMEOUT_MS, () => provider.compress(
               CONSOLIDATION_SYSTEM,
               `Concept: "${concept}"\n\nObservations:\n${prompt}`,
             )),
             new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error("compress timeout")), 30_000);
+              timer = setTimeout(() => reject(new Error("compress timeout")), COMPRESS_TIMEOUT_MS);
             }),
           ]);
           clearTimeout(timer);
@@ -170,11 +189,6 @@ export function registerConsolidateFunction(
           const now = new Date().toISOString();
           const obsIds = [...new Set(top.map((o) => o.id))];
           const sourceKey = consolidationKey(top);
-          const scopedProject =
-            typeof data.project === "string" && data.project.trim().length > 0
-              ? data.project.trim()
-              : undefined;
-
           const publicationLocks = ["mem:remember", ...sessionIds.map((sid) => `obs:${sid}`)];
           let adoptedId: string | undefined;
           let publishedMemory: Memory | undefined;
@@ -189,11 +203,7 @@ export function registerConsolidateFunction(
               if (!current || stableStringify(evidence(current)) !== stableStringify(original)) return false;
             }
             const memories = await collectAll<Memory>(kv, KV.memories);
-            const candidates = memories.filter((memory) =>
-              memory.isLatest !== false &&
-              memory.agentId === undefined &&
-              (!scopedProject || memory.project === scopedProject),
-            );
+            const candidates = memories.filter(isCandidate);
             const children = new Map<string, Memory[]>();
             for (const memory of candidates) {
               if (!memory.parentId) continue;

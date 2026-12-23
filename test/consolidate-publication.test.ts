@@ -151,7 +151,7 @@ describe("consolidation publication", () => {
     const publicationBarrier = new Promise<void>((resolve) => { release = resolve; });
     const list = f.kv.list;
     f.kv.list = async <T>(scope: string): Promise<T[]> => {
-      if (scope === KV.memories) {
+      if (scope === KV.memories && f.compress.mock.calls.length > 0) {
         entered();
         await publicationBarrier;
       }
@@ -349,6 +349,47 @@ describe("consolidation publication", () => {
     expect(await f.run()).toMatchObject({ consolidated: 1 });
     expect(await f.run()).toMatchObject({ consolidated: 0 });
     expect(await f.memories()).toHaveLength(1);
+  });
+
+  it("spends its model calls on concepts that are not consolidated yet", async () => {
+    const f = fixture();
+    for (let i = 0; i < 12; i++) await seed(f, "session-a", `concept-${i}`);
+    f.compress.mockImplementation(async (_system: string, prompt: string) => xml(prompt.split("\n")[0]));
+    expect(await f.run()).toMatchObject({ consolidated: 10 });
+    expect(await f.run()).toMatchObject({ consolidated: 2 });
+    expect(await f.run()).toMatchObject({ consolidated: 0 });
+    expect(f.compress).toHaveBeenCalledTimes(12);
+  });
+
+  it.each([
+    ["superseded", { isLatest: false }],
+    ["agent-owned", { agentId: "agent-1" }],
+    ["another project's", { project: "other" }],
+  ])("still asks the model when only %s memory covers the sources", async (_kind, extra) => {
+    const f = fixture();
+    await seed(f);
+    await f.run();
+    const [published] = await f.memories();
+    await f.kv.set(KV.memories, published.id, { ...published, ...extra });
+    await f.run();
+    expect(f.compress).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits up to two minutes for a slow model", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await seed(f);
+    f.compress.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(xml("Slow")), 90_000)));
+    const slow = f.run();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await slow).toMatchObject({ consolidated: 1 });
+
+    const g = fixture();
+    await seed(g);
+    g.compress.mockImplementation(() => new Promise(() => {}));
+    const stuck = g.run();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await stuck).toMatchObject({ consolidated: 0 });
   });
 
   it("recognises a memory published before consolidation keys existed", async () => {
